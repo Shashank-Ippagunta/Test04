@@ -137,16 +137,18 @@ export const ION_ELEMENTS = {
 // ---------------------------------------------------------------------
 // 7. SECTION TOOL (section plane / section box)
 // ---------------------------------------------------------------------
-// X = East, Y = North, Z = Up, in metres from the centre of the
-// selected project's 3D models.
 export const SECTION = {
-    edgeColor: "yellow",   // outline drawn where the section cuts the model
-    edgeWidth: 1.0,
-    boxColor: "white",     // outline of the section box / plane
+    maxPlanes: 6,
+    planeColors: ["#ff8c1a", "#2fb5ff", "#b06cff", "#38d27a", "#ff5c8a", "#ffd23f"],
+    planeFillAlpha: 0.12,  // see-through fill of a plane
+    boxColor: "#ffffff",
+    boxFillAlpha: 0.05,
+    axisColors: { x: "#ff5555", y: "#55dd55", z: "#5599ff" }, // box face handles
     handleSize: 14,        // drag handles, pixels
-    axisColors: { x: "#ff5555", y: "#55dd55", z: "#5599ff" },
-    step: 0.1,             // slider step, metres
-    minGap: 0.2            // smallest box size along an axis, metres
+    edgeColor: "yellow",   // outline where a cut meets the model
+    edgeWidth: 1.0,
+    boxStartFraction: 0.35, // "Place on model": box size as a share of the model
+    minGap: 0.5            // smallest box size along an axis, metres
 };
 
 // ---------------------------------------------------------------------
