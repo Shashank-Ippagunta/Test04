@@ -38,16 +38,21 @@ they display correctly whatever encoding the web server sends.
   or use Show all / Hide all. Hidden rows are greyed and struck through.
   The KML filter resets when you leave the KML legend or change project. The KML legend shows
   the KML of the selected project (all KML if none is selected).
-- **Section button (toolbar):** opens the section tool.
-  - Plane: one cut on X, Y or Z with a slider; Flip keeps the other side.
-  - Box: min / max sliders on X, Y and Z keep only what is inside.
-  - Drag the coloured dots on the model to move a cut (X red, Y green,
-    Z blue). Cut edges are outlined in yellow.
-  - Axes: X = East, Y = North, Z = Up, in metres from the model centre.
-  - It cuts the 3D models of the project picked in "Navigate To" (all 3D
-    models if none is picked) and re-fits when you change project.
+- **Section button (toolbar):** works like the Autodesk Forma viewer.
+  Two tabs; only the open tab cuts the model.
+  - **Planes** (up to 6): "+ Add plane", then click a floor (plan cut) or
+    a wall (vertical cut parallel to it). Or Quick add: Plan, Section N-S,
+    Section E-W. Each plane has an arrow on the model that points at the
+    part being cut away: drag it to move the plane, click it to flip.
+    The list has Hide / Flip / Delete per plane, and Clear all.
+  - **Box**: "Fit to model" (then drag faces inwards) or "Place on model"
+    (click a point). Drag a coloured dot to move that face, drag the
+    white dot to move the box, use Rotate to match a rotated grid.
+  - Closing the panel keeps the cuts (button shows "Section" with a dot);
+    picking another project clears them. Cut edges are outlined in yellow.
+    You can still click elements through the see-through plane fills.
   - Cesium shows cut objects hollow (no solid fill on the cut face).
-  - Colours, handle size and slider step: `SECTION` in config.js.
+  - Colours, handle size, max planes: `SECTION` in config.js.
 - **Bottom left:** info box; x closes it and clears the selection.
 
 ## Common edits (all in js/config.js)
