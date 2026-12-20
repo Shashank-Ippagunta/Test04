@@ -62,7 +62,7 @@ export function createSectionTool(viewer, adapters) {
         showVisuals: true,
         placing: null,          // "plane" | "box" while waiting for a click
         hover: null,            // handle under the mouse
-        clip: { count: -1, lists: [] }
+        cutting: false
     };
 
     // ---- Section frame -----------------------------------------------
@@ -94,23 +94,49 @@ export function createSectionTool(viewer, adapters) {
             C3.minimumByComponent(min, p, min);
             C3.maximumByComponent(max, p, max);
         };
-        S.targets.forEach(({ tileset }) => {
-            const bv = tileset.root && tileset.root.boundingVolume && tileset.root.boundingVolume.boundingVolume;
+        const includeVolume = bv => {
             if (bv && bv.halfAxes) {
                 const axes = [0, 1, 2].map(i => Cesium.Matrix3.getColumn(bv.halfAxes, i, new C3()));
                 for (const a of [-1, 1]) for (const b of [-1, 1]) for (const c of [-1, 1]) {
                     include(toFrame(add(add(add(bv.center, mul(axes[0], a)), mul(axes[1], b)), mul(axes[2], c))));
                 }
-            } else {
-                const s = tileset.boundingSphere;
-                const c = toFrame(s.center);
-                include(sub(c, v3(s.radius, s.radius, s.radius)));
-                include(add(c, v3(s.radius, s.radius, s.radius)));
+            } else if (bv && bv.radius !== undefined) {
+                const c = toFrame(bv.center);
+                include(sub(c, v3(bv.radius, bv.radius, bv.radius)));
+                include(add(c, v3(bv.radius, bv.radius, bv.radius)));
             }
+        };
+        S.targets.forEach(({ tileset }) => {
+            const volumes = contentVolumes(tileset);
+            if (volumes.length) volumes.forEach(includeVolume);
+            else includeVolume(tileset.root && tileset.root.boundingVolume && tileset.root.boundingVolume.boundingVolume);
         });
         S.extent = { min, max };
         S.dirty = false;
         return true;
+    }
+
+    // Boxes around the actual geometry of the tiles. The tileset's outer
+    // box is often much larger than the building, so use the content
+    // boxes of the leaf tiles (and of "add" tiles, whose content is not
+    // repeated in their children) instead.
+    function contentVolumes(tileset) {
+        const out = [];
+        const stack = tileset.root ? [tileset.root] : [];
+        let visited = 0;
+        while (stack.length && visited < 5000) {
+            const tile = stack.pop();
+            visited++;
+            const children = tile.children || [];
+            const isLeaf = children.length === 0;
+            const isAdd = tile.refine === 0; // Cesium3DTileRefine.ADD
+            if (tile.hasRenderableContent && (isLeaf || isAdd)) {
+                const v = tile.contentBoundingVolume;
+                if (v && v.boundingVolume) out.push(v.boundingVolume);
+            }
+            children.forEach(c => stack.push(c));
+        }
+        return out;
     }
 
     const extentCenter = () => mul(add(S.extent.min, S.extent.max), 0.5);
@@ -148,35 +174,57 @@ export function createSectionTool(viewer, adapters) {
         return specs;
     }
 
-    function applyClipping() {
-        const specs = currentSpecs();
-        if (specs.length === S.clip.count) {
-            // Same number of planes: move them (cheap, used while dragging).
-            S.clip.lists.forEach(list => list.forEach((plane, i) => {
-                plane.normal = specs[i][0];
-                plane.distance = specs[i][1];
-            }));
-            return;
-        }
-        adapters.forEach(({ tileset }) => {
-            if (tileset.clippingPlanes) tileset.clippingPlanes = undefined;
-        });
-        S.clip = { count: specs.length, lists: [] };
-        if (specs.length === 0) return;
+    // Each tileset gets ONE ClippingPlaneCollection with a fixed set of
+    // planes, assigned once and never replaced or removed. (Replacing or
+    // removing a tileset's clipping planes makes Cesium destroy them while
+    // loaded tiles still use them, which stops rendering.) Unused planes
+    // are parked far away where they cut nothing, and the collection is
+    // switched off with "enabled" when there is nothing to cut.
+    const NEUTRAL = [v3(0, 0, 1), 1.0e7]; // keeps everything within 10,000 km
+    const collections = new Map();        // tileset -> { collection, planes }
 
-        const edgeColor = Cesium.Color.fromCssColorString(SECTION.edgeColor);
-        S.targets.forEach(({ tileset }) => {
-            const list = specs.map(([n, d]) => new Cesium.ClippingPlane(C3.clone(n), d));
-            // world = originMatrix * modelMatrix * plane  ->  modelMatrix = originMatrix^-1 * frame
-            const modelMatrix = Cesium.Matrix4.multiply(
-                Cesium.Matrix4.inverse(tileset.clippingPlanesOriginMatrix, new Cesium.Matrix4()),
-                S.frame, new Cesium.Matrix4());
-            tileset.clippingPlanes = new Cesium.ClippingPlaneCollection({
-                planes: list, modelMatrix, unionClippingRegions: true,
-                edgeColor, edgeWidth: SECTION.edgeWidth
+    function collectionFor(tileset) {
+        let entry = collections.get(tileset);
+        if (!entry) {
+            const planes = [];
+            for (let i = 0; i < SECTION.maxPlanes; i++) {
+                planes.push(new Cesium.ClippingPlane(C3.clone(NEUTRAL[0]), NEUTRAL[1]));
+            }
+            const collection = new Cesium.ClippingPlaneCollection({
+                planes,
+                unionClippingRegions: true, // anything cut by ANY plane is removed
+                enabled: false,
+                edgeColor: Cesium.Color.fromCssColorString(SECTION.edgeColor),
+                edgeWidth: SECTION.edgeWidth
             });
-            S.clip.lists.push(list);
+            tileset.clippingPlanes = collection;
+            entry = { collection, planes };
+            collections.set(tileset, entry);
+        }
+        return entry;
+    }
+
+    function applyClipping() {
+        const specs = currentSpecs().slice(0, SECTION.maxPlanes);
+        adapters.forEach(({ tileset }) => {
+            const isTarget = S.targets.some(a => a.tileset === tileset);
+            const use = isTarget ? specs : [];
+            if (!collections.has(tileset) && use.length === 0) return; // never cut: leave untouched
+            const { collection, planes } = collectionFor(tileset);
+            if (isTarget && S.frame) {
+                // world = originMatrix * modelMatrix * plane  ->  modelMatrix = originMatrix^-1 * frame
+                collection.modelMatrix = Cesium.Matrix4.multiply(
+                    Cesium.Matrix4.inverse(tileset.clippingPlanesOriginMatrix, new Cesium.Matrix4()),
+                    S.frame, new Cesium.Matrix4());
+            }
+            planes.forEach((plane, i) => {
+                const [n, d] = use[i] || NEUTRAL;
+                plane.normal = n;
+                plane.distance = d;
+            });
+            collection.enabled = use.length > 0;
         });
+        S.cutting = specs.length > 0;
     }
 
     // ---- Planes ----------------------------------------------------------
@@ -687,7 +735,7 @@ export function createSectionTool(viewer, adapters) {
 
         setHint(defaultHint());
 
-        const cutting = S.clip.count > 0;
+        const cutting = S.cutting;
         openButton.classList.toggle("active", cutting);
         openButton.classList.toggle("open", S.panelOpen);
         openButton.textContent = cutting ? "Section \u25CF" : "Section";
@@ -706,10 +754,10 @@ export function createSectionTool(viewer, adapters) {
         S.box = null;
         S.dirty = true;
         cancelPlacing();
-        S.clip.count = -1;
         changed();
     });
 
     render();
     return { setPanelOpen };
 }
+
