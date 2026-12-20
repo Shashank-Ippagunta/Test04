@@ -1,310 +1,519 @@
 // =====================================================================
-//  section.js  -  section plane / section box for the 3D tilesets
+//  section.js  -  section tool, modelled on the Autodesk Forma viewer
 // ---------------------------------------------------------------------
-//  Like the section tools in ACC / Navisworks:
-//    Plane : one cut across X, Y or Z, with a Flip button
-//    Box   : six cuts (min / max on X, Y and Z) that keep only what is
-//            inside the box
-//  Move a cut with its slider, or drag its coloured dot on the model.
+//  Two tabs; only the open tab cuts the model.
 //
-//  Axes: X = East, Y = North, Z = Up, in metres from the centre of the
-//  section's target models. Target = the 3D models of the project picked
-//  in "Navigate To", or all 3D models when no project is picked.
+//  PLANES (up to 6)
+//    Add plane    then click a surface on the model: the plane is placed
+//                 on that surface (floor -> plan cut, wall -> vertical
+//                 cut parallel to the wall).
+//    Quick add    Plan / Section N-S / Section E-W at the model centre.
+//    On the model each plane has an arrow. The arrow points at the part
+//    that is cut away.  Drag the arrow (or its dot) to move the plane;
+//    click it once to flip.  The list has Hide / Flip / Delete per plane
+//    and Clear all.
 //
-//  How it works: each target tileset gets a Cesium ClippingPlaneCollection.
-//  All collections share one East-North-Up frame (the "section frame"),
-//  so one set of slider values cuts every model in the same place.
+//  BOX
+//    Fit to model, or Place on model (click a point).  Drag a coloured
+//    dot on a face to resize; drag the white centre dot to move the box
+//    sideways; the Rotate slider turns it to match a rotated grid.
+//
+//  Cuts stay when the panel is closed (the frame and handles hide), and
+//  are cleared when another project is picked.
+//
+//  Maths: every target tileset gets a Cesium ClippingPlaneCollection in
+//  one shared East-North-Up "section frame" (x = East, y = North, z = Up,
+//  metres, origin at the centre of the target models).
 // =====================================================================
 
 import { SECTION } from "./config.js";
 import { state, on } from "./state.js";
 import { el } from "./utils.js";
 
-const AXES = ["x", "y", "z"];
-const AXIS_LABEL = { x: "X (East)", y: "Y (North)", z: "Z (Up)" };
-const UNIT = {
-    x: new Cesium.Cartesian3(1, 0, 0),
-    y: new Cesium.Cartesian3(0, 1, 0),
-    z: new Cesium.Cartesian3(0, 0, 1)
-};
+const C3 = Cesium.Cartesian3;
+const v3 = (x, y, z) => new C3(x, y, z);
+const add = (a, b) => C3.add(a, b, new C3());
+const sub = (a, b) => C3.subtract(a, b, new C3());
+const mul = (a, s) => C3.multiplyByScalar(a, s, new C3());
+const cross = (a, b) => C3.cross(a, b, new C3());
+const norm = a => C3.normalize(a, new C3());
+const dot = (a, b) => C3.dot(a, b);
+const UP = v3(0, 0, 1);
+const COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 
 const toWindow = (scene, position) =>
     (Cesium.SceneTransforms.worldToWindowCoordinates ||
      Cesium.SceneTransforms.wgs84ToWindowCoordinates)(scene, position);
 
-const round = v => Math.round(v * 100) / 100;
-
 export function createSectionTool(viewer, adapters) {
-    // ---- Section state --------------------------------------------------
+    const scene = viewer.scene;
+    const camera = scene.screenSpaceCameraController;
+
     const S = {
-        mode: "off",          // "off" | "plane" | "box"
-        axis: "z",            // plane mode axis
-        flip: false,          // plane mode: keep the other side
-        plane: 0,             // plane mode position (m)
-        box: { x: [0, 0], y: [0, 0], z: [0, 0] },   // box mode [min, max] (m)
-        range: { x: [0, 0], y: [0, 0], z: [0, 0] }, // model extent (m)
-        frame: null,          // section frame (East-North-Up matrix)
-        orientation: null,    // its rotation, for the outline entity
-        targets: [],          // adapters being cut
-        planes: [],           // ClippingPlane objects, shared layout per tileset
+        tab: "planes",          // "planes" | "box"
+        planes: [],             // { id, name, dir, point, visible, color }
+        box: null,              // { center, half: [u, v, w], angle (deg) }
+        nextId: 1,
+        frame: null, frameRot: null, inverse: null,
+        extent: null,           // { min, max } of the target models, section frame
+        targets: [],
+        dirty: true,            // targets changed: recompute the frame
         panelOpen: false,
-        dirty: true           // target changed: recompute frame and extent
+        showVisuals: true,
+        placing: null,          // "plane" | "box" while waiting for a click
+        hover: null,            // handle under the mouse
+        clip: { count: -1, lists: [] }
     };
 
-    // ---- Target and section frame -------------------------------------
+    // ---- Section frame -----------------------------------------------
+    const toWorld = p => Cesium.Matrix4.multiplyByPoint(S.frame, p, new C3());
+    const dirToWorld = d => Cesium.Matrix4.multiplyByPointAsVector(S.frame, d, new C3());
+    const toFrame = p => Cesium.Matrix4.multiplyByPoint(S.inverse, p, new C3());
+    const dirToFrame = d => Cesium.Matrix4.multiplyByPointAsVector(S.inverse, d, new C3());
+
     function targetAdapters() {
         const project = state.activeProject;
         if (project && project.adapters.length) return project.adapters;
         return adapters;
     }
 
-    // Model extent in the section frame, from each tileset's root
-    // bounding box (or sphere when there is no box).
-    function computeFrame() {
+    function ensureFrame() {
+        if (!S.dirty && S.frame) return true;
         S.targets = targetAdapters();
         if (S.targets.length === 0) return false;
 
-        const spheres = S.targets.map(a => a.tileset.boundingSphere);
-        const center = Cesium.BoundingSphere.fromBoundingSpheres(spheres).center;
+        const center = Cesium.BoundingSphere.fromBoundingSpheres(
+            S.targets.map(a => a.tileset.boundingSphere)).center;
         S.frame = Cesium.Transforms.eastNorthUpToFixedFrame(center);
-        S.orientation = Cesium.Quaternion.fromRotationMatrix(
-            Cesium.Matrix4.getMatrix3(S.frame, new Cesium.Matrix3()));
-        const inverse = Cesium.Matrix4.inverse(S.frame, new Cesium.Matrix4());
+        S.frameRot = Cesium.Matrix4.getMatrix3(S.frame, new Cesium.Matrix3());
+        S.inverse = Cesium.Matrix4.inverse(S.frame, new Cesium.Matrix4());
 
-        const min = [Infinity, Infinity, Infinity];
-        const max = [-Infinity, -Infinity, -Infinity];
-        const include = world => {
-            const p = Cesium.Matrix4.multiplyByPoint(inverse, world, new Cesium.Cartesian3());
-            [p.x, p.y, p.z].forEach((v, i) => { min[i] = Math.min(min[i], v); max[i] = Math.max(max[i], v); });
+        const min = v3(Infinity, Infinity, Infinity);
+        const max = v3(-Infinity, -Infinity, -Infinity);
+        const include = p => {
+            C3.minimumByComponent(min, p, min);
+            C3.maximumByComponent(max, p, max);
         };
-
         S.targets.forEach(({ tileset }) => {
             const bv = tileset.root && tileset.root.boundingVolume && tileset.root.boundingVolume.boundingVolume;
             if (bv && bv.halfAxes) {
-                const axes = [0, 1, 2].map(i => Cesium.Matrix3.getColumn(bv.halfAxes, i, new Cesium.Cartesian3()));
-                for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (const sz of [-1, 1]) {
-                    const c = Cesium.Cartesian3.clone(bv.center);
-                    Cesium.Cartesian3.add(c, Cesium.Cartesian3.multiplyByScalar(axes[0], sx, new Cesium.Cartesian3()), c);
-                    Cesium.Cartesian3.add(c, Cesium.Cartesian3.multiplyByScalar(axes[1], sy, new Cesium.Cartesian3()), c);
-                    Cesium.Cartesian3.add(c, Cesium.Cartesian3.multiplyByScalar(axes[2], sz, new Cesium.Cartesian3()), c);
-                    include(c);
+                const axes = [0, 1, 2].map(i => Cesium.Matrix3.getColumn(bv.halfAxes, i, new C3()));
+                for (const a of [-1, 1]) for (const b of [-1, 1]) for (const c of [-1, 1]) {
+                    include(toFrame(add(add(add(bv.center, mul(axes[0], a)), mul(axes[1], b)), mul(axes[2], c))));
                 }
             } else {
                 const s = tileset.boundingSphere;
-                const local = Cesium.Matrix4.multiplyByPoint(inverse, s.center, new Cesium.Cartesian3());
-                [local.x, local.y, local.z].forEach((v, i) => {
-                    min[i] = Math.min(min[i], v - s.radius);
-                    max[i] = Math.max(max[i], v + s.radius);
-                });
+                const c = toFrame(s.center);
+                include(sub(c, v3(s.radius, s.radius, s.radius)));
+                include(add(c, v3(s.radius, s.radius, s.radius)));
             }
         });
-
-        AXES.forEach((a, i) => {
-            S.range[a] = [Math.floor(min[i] * 10) / 10, Math.ceil(max[i] * 10) / 10];
-        });
+        S.extent = { min, max };
         S.dirty = false;
         return true;
     }
 
-    function resetValues() {
-        AXES.forEach(a => { S.box[a] = [S.range[a][0], S.range[a][1]]; });
-        S.plane = round((S.range[S.axis][0] + S.range[S.axis][1]) / 2);
+    const extentCenter = () => mul(add(S.extent.min, S.extent.max), 0.5);
+    const extentSize = () => sub(S.extent.max, S.extent.min);
+    const modelSize = () => C3.magnitude(extentSize());
+    function extentCorners() {
+        const { min, max } = S.extent;
+        const out = [];
+        for (const x of [min.x, max.x]) for (const y of [min.y, max.y]) for (const z of [min.z, max.z]) out.push(v3(x, y, z));
+        return out;
     }
 
-    // ---- Clipping planes ----------------------------------------------
+    // ---- Clipping ------------------------------------------------------
     // A ClippingPlane keeps the side where dot(normal, p) + distance >= 0.
-    function planeSpecs() {
-        if (S.mode === "box") {
-            const specs = [];
-            AXES.forEach(a => {
-                specs.push([UNIT[a], -S.box[a][0]]);                                          // keep >= min
-                specs.push([Cesium.Cartesian3.negate(UNIT[a], new Cesium.Cartesian3()), S.box[a][1]]); // keep <= max
-            });
-            return specs;
-        }
-        if (S.mode === "plane") {
-            return S.flip
-                ? [[UNIT[S.axis], -S.plane]]                                                   // keep >= value
-                : [[Cesium.Cartesian3.negate(UNIT[S.axis], new Cesium.Cartesian3()), S.plane]]; // keep <= value
-        }
-        return [];
+    // All collections use "union": anything cut by ANY plane is removed.
+    function boxAxes(box) {
+        const a = Cesium.Math.toRadians(box.angle);
+        return [v3(Math.cos(a), Math.sin(a), 0), v3(-Math.sin(a), Math.cos(a), 0), v3(0, 0, 1)];
     }
 
-    // Removes all clipping, then (if a mode is on) gives every target
-    // tileset a fresh collection in the shared section frame.
-    function rebuildClipping() {
+    function currentSpecs() {
+        if (!S.frame) return [];
+        if (S.tab === "planes") {
+            // The arrow (dir) points at the removed side: keep dot(dir, p - point) <= 0
+            return S.planes.filter(p => p.visible)
+                .map(p => [mul(p.dir, -1), dot(p.dir, p.point)]);
+        }
+        if (!S.box) return [];
+        const specs = [];
+        boxAxes(S.box).forEach((e, i) => {
+            const h = S.box.half[i];
+            specs.push([e, -dot(e, S.box.center) + h]);            // keep dot(e, p - c) >= -h
+            specs.push([mul(e, -1), dot(e, S.box.center) + h]);    // keep dot(e, p - c) <= h
+        });
+        return specs;
+    }
+
+    function applyClipping() {
+        const specs = currentSpecs();
+        if (specs.length === S.clip.count) {
+            // Same number of planes: move them (cheap, used while dragging).
+            S.clip.lists.forEach(list => list.forEach((plane, i) => {
+                plane.normal = specs[i][0];
+                plane.distance = specs[i][1];
+            }));
+            return;
+        }
         adapters.forEach(({ tileset }) => {
             if (tileset.clippingPlanes) tileset.clippingPlanes = undefined;
         });
-        S.planes = [];
-        if (S.mode === "off" || !S.frame) return;
+        S.clip = { count: specs.length, lists: [] };
+        if (specs.length === 0) return;
 
         const edgeColor = Cesium.Color.fromCssColorString(SECTION.edgeColor);
         S.targets.forEach(({ tileset }) => {
-            const planes = planeSpecs().map(([n, d]) => new Cesium.ClippingPlane(Cesium.Cartesian3.clone(n), d));
+            const list = specs.map(([n, d]) => new Cesium.ClippingPlane(C3.clone(n), d));
             // world = originMatrix * modelMatrix * plane  ->  modelMatrix = originMatrix^-1 * frame
-            const toFrame = Cesium.Matrix4.multiply(
+            const modelMatrix = Cesium.Matrix4.multiply(
                 Cesium.Matrix4.inverse(tileset.clippingPlanesOriginMatrix, new Cesium.Matrix4()),
                 S.frame, new Cesium.Matrix4());
             tileset.clippingPlanes = new Cesium.ClippingPlaneCollection({
-                planes,
-                modelMatrix: toFrame,
-                unionClippingRegions: S.mode === "box", // box: cut away what is outside ANY face
-                edgeColor,
-                edgeWidth: SECTION.edgeWidth
+                planes: list, modelMatrix, unionClippingRegions: true,
+                edgeColor, edgeWidth: SECTION.edgeWidth
             });
-            S.planes.push(planes);
+            S.clip.lists.push(list);
         });
     }
 
-    // Moves the existing planes to the current values.
-    function updatePlanes() {
-        const specs = planeSpecs();
-        S.planes.forEach(planes => planes.forEach((plane, i) => {
-            if (!specs[i]) return;
-            plane.normal = specs[i][0];
-            plane.distance = specs[i][1];
-        }));
+    // ---- Planes ----------------------------------------------------------
+    function addPlane(dir, point) {
+        if (S.planes.length >= SECTION.maxPlanes) return;
+        const plane = {
+            id: S.nextId++,
+            dir: norm(dir),
+            point,
+            visible: true,
+            color: SECTION.planeColors[(S.nextId - 2) % SECTION.planeColors.length]
+        };
+        plane.name = `Plane ${plane.id}`;
+        S.planes.push(plane);
+        createPlaneVisuals(plane);
+        changed();
     }
 
-    // ---- On-model visuals: outline + drag handles ---------------------
-    const local = (x, y, z) => Cesium.Matrix4.multiplyByPoint(S.frame, new Cesium.Cartesian3(x, y, z), new Cesium.Cartesian3());
-    const mid = a => (S.box[a][0] + S.box[a][1]) / 2;
+    function removePlane(plane) {
+        S.planes = S.planes.filter(p => p !== plane);
+        (plane.entities || []).forEach(e => viewer.entities.remove(e));
+        changed();
+    }
 
-    // Centre and size of the outline, in the section frame.
-    function outlineShape() {
-        if (S.mode === "box") {
-            return {
-                center: [mid("x"), mid("y"), mid("z")],
-                size: AXES.map(a => Math.max(S.box[a][1] - S.box[a][0], 0.01))
-            };
+    function clampPlane(plane) {
+        const ts = extentCorners().map(c => dot(c, plane.dir));
+        const t = dot(plane.point, plane.dir);
+        const clamped = Math.min(Math.max(...ts), Math.max(Math.min(...ts), t));
+        plane.point = add(plane.point, mul(plane.dir, clamped - t));
+    }
+
+    function describePlane(plane) {
+        if (Math.abs(plane.dir.z) > 0.9) {
+            const height = plane.point.z - S.extent.min.z;
+            return `Plan cut, ${height.toFixed(1)} m above base (removes ${plane.dir.z > 0 ? "above" : "below"})`;
         }
-        const center = AXES.map(a => (S.range[a][0] + S.range[a][1]) / 2);
-        const size = AXES.map(a => S.range[a][1] - S.range[a][0]);
-        const i = AXES.indexOf(S.axis);
-        center[i] = S.plane;
-        size[i] = 0.01;
-        return { center, size };
+        const azimuth = (Cesium.Math.toDegrees(Math.atan2(plane.dir.x, plane.dir.y)) + 360) % 360;
+        return `Vertical cut (removes ${COMPASS[Math.round(azimuth / 45) % 8]} side)`;
     }
 
-    const outline = viewer.entities.add({
-        show: false,
-        position: new Cesium.CallbackProperty(() => S.frame && local(...outlineShape().center), false),
-        orientation: new Cesium.CallbackProperty(() => S.orientation, false),
-        box: {
-            dimensions: new Cesium.CallbackProperty(() => {
-                const s = outlineShape().size;
-                return new Cesium.Cartesian3(s[0], s[1], s[2]);
+    // Rectangle of a plane, sized to the model: centre, axes and size.
+    function planeRect(plane) {
+        const n = plane.dir;
+        const t1 = Math.abs(n.z) > 0.9 ? v3(1, 0, 0) : norm(cross(UP, n));
+        const t2 = cross(n, t1); // right-handed: t1 x t2 = n
+        let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
+        extentCorners().forEach(c => {
+            const r = sub(c, plane.point);
+            min1 = Math.min(min1, dot(r, t1)); max1 = Math.max(max1, dot(r, t1));
+            min2 = Math.min(min2, dot(r, t2)); max2 = Math.max(max2, dot(r, t2));
+        });
+        const center = add(plane.point, add(mul(t1, (min1 + max1) / 2), mul(t2, (min2 + max2) / 2)));
+        return { center, t1, t2, n, size1: max1 - min1, size2: max2 - min2 };
+    }
+
+    function orientationOf(columns) {
+        const m = Cesium.Matrix3.fromColumnMajorArray(columns.flatMap(c => [c.x, c.y, c.z]));
+        return Cesium.Quaternion.fromRotationMatrix(Cesium.Matrix3.multiply(S.frameRot, m, new Cesium.Matrix3()));
+    }
+
+    const arrowLength = () => Math.max(2, modelSize() * 0.08);
+    const handleSize = key => (S.hover === key ? SECTION.handleSize * 1.5 : SECTION.handleSize);
+
+    function createPlaneVisuals(plane) {
+        const color = Cesium.Color.fromCssColorString(plane.color);
+        const shown = () => visualsOn() && S.tab === "planes" && plane.visible;
+        const key = `plane-${plane.id}`;
+
+        const fill = viewer.entities.add({
+            show: new Cesium.CallbackProperty(shown, false),
+            position: new Cesium.CallbackProperty(() => toWorld(planeRect(plane).center), false),
+            orientation: new Cesium.CallbackProperty(() => {
+                const r = planeRect(plane);
+                return orientationOf([r.t1, r.t2, r.n]);
             }, false),
-            fill: false,
-            outline: true,
-            outlineColor: Cesium.Color.fromCssColorString(SECTION.boxColor)
-        }
-    });
-    outline.cvSection = { kind: "outline" };
-
-    // Handle position in the section frame.
-    function handlePoint(face) {
-        if (face.kind === "plane") {
-            const p = AXES.map(a => (S.range[a][0] + S.range[a][1]) / 2);
-            p[AXES.indexOf(S.axis)] = S.plane;
-            return p;
-        }
-        const p = [mid("x"), mid("y"), mid("z")];
-        p[AXES.indexOf(face.axis)] = S.box[face.axis][face.side];
-        return p;
-    }
-
-    function makeHandle(face, colorFn) {
-        const entity = viewer.entities.add({
-            show: false,
-            position: new Cesium.CallbackProperty(() => S.frame && local(...handlePoint(face)), false),
-            point: {
-                pixelSize: SECTION.handleSize,
-                color: new Cesium.CallbackProperty(colorFn, false),
-                outlineColor: Cesium.Color.WHITE,
-                outlineWidth: 2,
-                disableDepthTestDistance: Number.POSITIVE_INFINITY // visible through the model
+            box: {
+                dimensions: new Cesium.CallbackProperty(() => {
+                    const r = planeRect(plane);
+                    return v3(r.size1, r.size2, 0.02);
+                }, false),
+                material: color.withAlpha(SECTION.planeFillAlpha),
+                outline: true,
+                outlineColor: color
             }
         });
-        entity.cvSection = face;
-        return entity;
+        fill.cvSection = { kind: "fill" };
+
+        const arrowMaterial = new Cesium.PolylineArrowMaterialProperty(color);
+        const arrow = viewer.entities.add({
+            show: new Cesium.CallbackProperty(shown, false),
+            polyline: {
+                positions: new Cesium.CallbackProperty(() => {
+                    const c = planeRect(plane).center;
+                    return [toWorld(c), toWorld(add(c, mul(plane.dir, arrowLength())))];
+                }, false),
+                width: new Cesium.CallbackProperty(() => (S.hover === key ? 22 : 16), false),
+                material: arrowMaterial,
+                depthFailMaterial: arrowMaterial, // visible through the model
+                arcType: Cesium.ArcType.NONE
+            }
+        });
+        arrow.cvSection = { kind: "plane", plane, key };
+
+        const dotHandle = viewer.entities.add({
+            show: new Cesium.CallbackProperty(shown, false),
+            position: new Cesium.CallbackProperty(() => toWorld(planeRect(plane).center), false),
+            point: {
+                pixelSize: new Cesium.CallbackProperty(() => handleSize(key), false),
+                color: Cesium.Color.WHITE,
+                outlineColor: color,
+                outlineWidth: 3,
+                disableDepthTestDistance: Number.POSITIVE_INFINITY
+            }
+        });
+        dotHandle.cvSection = { kind: "plane", plane, key };
+
+        plane.entities = [fill, arrow, dotHandle];
     }
 
-    const axisColor = a => Cesium.Color.fromCssColorString(SECTION.axisColors[a]);
-    const boxHandles = [];
-    AXES.forEach(a => [0, 1].forEach(side => {
-        boxHandles.push(makeHandle({ kind: "box", axis: a, side }, () => axisColor(a)));
+    // ---- Box -------------------------------------------------------------
+    function fitBox() {
+        const size = extentSize();
+        S.box = { center: extentCenter(), half: [size.x / 2, size.y / 2, size.z / 2], angle: S.box ? S.box.angle : 0 };
+        changed();
+    }
+
+    function placeBox(point) {
+        const size = extentSize();
+        const f = SECTION.boxStartFraction / 2;
+        S.box = {
+            center: point,
+            half: [Math.max(2.5, size.x * f), Math.max(2.5, size.y * f), Math.max(2.5, size.z * f)],
+            angle: S.box ? S.box.angle : 0
+        };
+        changed();
+    }
+
+    const boxShown = () => visualsOn() && S.tab === "box" && !!S.box;
+    const boxColor = Cesium.Color.fromCssColorString(SECTION.boxColor);
+
+    const boxFill = viewer.entities.add({
+        show: new Cesium.CallbackProperty(boxShown, false),
+        position: new Cesium.CallbackProperty(() => S.box && toWorld(S.box.center), false),
+        orientation: new Cesium.CallbackProperty(() => S.box && orientationOf(boxAxes(S.box)), false),
+        box: {
+            dimensions: new Cesium.CallbackProperty(() => S.box && v3(S.box.half[0] * 2, S.box.half[1] * 2, S.box.half[2] * 2), false),
+            material: boxColor.withAlpha(SECTION.boxFillAlpha),
+            outline: true,
+            outlineColor: boxColor
+        }
+    });
+    boxFill.cvSection = { kind: "fill" };
+
+    const AXIS_KEYS = ["x", "y", "z"];
+    [0, 1, 2].forEach(axis => [-1, 1].forEach(sign => {
+        const key = `face-${axis}-${sign}`;
+        const handle = viewer.entities.add({
+            show: new Cesium.CallbackProperty(boxShown, false),
+            position: new Cesium.CallbackProperty(() => {
+                if (!S.box) return undefined;
+                const e = boxAxes(S.box)[axis];
+                return toWorld(add(S.box.center, mul(e, sign * S.box.half[axis])));
+            }, false),
+            point: {
+                pixelSize: new Cesium.CallbackProperty(() => handleSize(key), false),
+                color: Cesium.Color.fromCssColorString(SECTION.axisColors[AXIS_KEYS[axis]]),
+                outlineColor: Cesium.Color.WHITE,
+                outlineWidth: 2,
+                disableDepthTestDistance: Number.POSITIVE_INFINITY
+            }
+        });
+        handle.cvSection = { kind: "face", axis, sign, key };
     }));
-    const planeHandle = makeHandle({ kind: "plane" }, () => axisColor(S.axis));
 
-    function updateVisuals() {
-        const visible = S.panelOpen && S.mode !== "off" && !!S.frame;
-        outline.show = visible;
-        boxHandles.forEach(h => { h.show = visible && S.mode === "box"; });
-        planeHandle.show = visible && S.mode === "plane";
+    const moveHandle = viewer.entities.add({
+        show: new Cesium.CallbackProperty(boxShown, false),
+        position: new Cesium.CallbackProperty(() => S.box && toWorld(S.box.center), false),
+        point: {
+            pixelSize: new Cesium.CallbackProperty(() => handleSize("move") + 4, false),
+            color: Cesium.Color.WHITE,
+            outlineColor: Cesium.Color.BLACK,
+            outlineWidth: 2,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY
+        }
+    });
+    moveHandle.cvSection = { kind: "move", key: "move" };
+
+    function describeBox() {
+        if (!S.box) return "No box yet";
+        const [u, v, w] = S.box.half.map(h => (h * 2).toFixed(1));
+        return `${u} \u00D7 ${v} \u00D7 ${w} m, rotated ${S.box.angle}\u00B0`;
     }
 
-    // ---- Dragging handles on the model --------------------------------
-    // Mouse movement is converted to metres along the handle's axis by
-    // projecting that axis onto the screen.
-    function metresAlong(axis, worldPoint, start, end) {
-        const dir = Cesium.Matrix4.multiplyByPointAsVector(S.frame, UNIT[axis], new Cesium.Cartesian3());
-        const a = toWindow(viewer.scene, worldPoint);
-        const b = toWindow(viewer.scene, Cesium.Cartesian3.add(worldPoint, dir, new Cesium.Cartesian3()));
+    // ---- Mouse: placing, hover, drag -------------------------------------
+    function visualsOn() {
+        return S.panelOpen && S.showVisuals && !!S.frame;
+    }
+
+    // Metres moved along a section-frame direction for a mouse movement.
+    function metresAlong(dir, framePoint, start, end) {
+        const world = toWorld(framePoint);
+        const a = toWindow(scene, world);
+        const b = toWindow(scene, add(world, dirToWorld(dir)));
         if (!a || !b) return 0;
         const sx = b.x - a.x, sy = b.y - a.y;
         const lengthSq = sx * sx + sy * sy; // (pixels per metre)^2
-        if (lengthSq < 1e-6) return 0;      // axis points straight at the camera
+        if (lengthSq < 1e-6) return 0;
         return ((end.x - start.x) * sx + (end.y - start.y) * sy) / lengthSq;
     }
 
-    function moveFace(face, delta) {
-        if (face.kind === "plane") {
-            const [lo, hi] = S.range[S.axis];
-            S.plane = round(Math.min(hi, Math.max(lo, S.plane + delta)));
-        } else {
-            const [lo, hi] = S.range[face.axis];
-            const b = S.box[face.axis];
-            if (face.side === 0) b[0] = round(Math.max(lo, Math.min(b[0] + delta, b[1] - SECTION.minGap)));
-            else b[1] = round(Math.min(hi, Math.max(b[1] + delta, b[0] + SECTION.minGap)));
-        }
-        updatePlanes();
-        syncControls();
+    // Where the mouse ray meets the horizontal plane z = height (frame).
+    function groundPoint(windowPos, height) {
+        const ray = scene.camera.getPickRay(windowPos);
+        if (!ray) return undefined;
+        const o = toFrame(ray.origin), d = dirToFrame(ray.direction);
+        if (Math.abs(d.z) < 1e-6) return undefined;
+        const t = (height - o.z) / d.z;
+        return t > 0 ? add(o, mul(d, t)) : undefined;
     }
 
-    let dragging = null;
-    const dragHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
-    const camera = viewer.scene.screenSpaceCameraController;
+    // The section handle under a screen position (ignores plane / box fills).
+    function handleAt(position) {
+        const picks = scene.drillPick(position, 6);
+        const hit = picks.find(p => p && p.id && p.id.cvSection && p.id.cvSection.kind !== "fill");
+        return hit ? hit.id.cvSection : undefined;
+    }
 
-    dragHandler.setInputAction(click => {
-        if (!outline.show) return;
-        const picked = viewer.scene.pick(click.position);
-        const face = picked && picked.id && picked.id.cvSection;
-        if (!face || face.kind === "outline") return;
-        dragging = face;
-        camera.enableInputs = false; // stop the camera moving while dragging
-        viewer.scene.canvas.style.cursor = "grabbing";
+    // A surface point and its facing direction, from depth picking.
+    function surfaceAt(position) {
+        if (!scene.pickPositionSupported) return undefined;
+        const p = scene.pickPosition(position);
+        if (!p) return undefined;
+        const px = scene.pickPosition(new Cesium.Cartesian2(position.x + 4, position.y));
+        const py = scene.pickPosition(new Cesium.Cartesian2(position.x, position.y + 4));
+        let normal;
+        if (px && py) {
+            const c = cross(sub(px, p), sub(py, p));
+            if (C3.magnitude(c) > 1e-9) normal = dirToFrame(norm(c));
+        }
+        return { point: toFrame(p), normal };
+    }
+
+    function finishPlacing(position) {
+        const mode = S.placing;
+        S.placing = null;
+        state.sectionPlacing = false;
+        scene.canvas.style.cursor = "";
+        const hit = surfaceAt(position);
+        if (!hit) { setHint("No model surface there. Try again on the model."); render(); return; }
+        if (mode === "box") { placeBox(hit.point); return; }
+
+        // The arrow points at the camera side of the clicked surface, so
+        // a floor clicked from above becomes a plan cut. Snap to a
+        // horizontal plane or to a vertical plane facing the same way.
+        const toCamera = sub(toFrame(scene.camera.positionWC), hit.point);
+        let n = hit.normal || v3(0, 0, Math.sign(toCamera.z) || 1);
+        if (dot(n, toCamera) < 0) n = mul(n, -1);
+        const dir = Math.abs(n.z) > 0.7 ? v3(0, 0, Math.sign(n.z)) : norm(v3(n.x, n.y, 0));
+        addPlane(dir, hit.point);
+    }
+
+    let drag = null;
+    let lastHover = 0;
+    const handler = new Cesium.ScreenSpaceEventHandler(scene.canvas);
+    const block = () => { state.ignoreClickUntil = performance.now() + 300; };
+
+    handler.setInputAction(click => {
+        if (!S.placing) return;
+        block();
+        finishPlacing(click.position);
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
+    handler.setInputAction(down => {
+        if (S.placing || !visualsOn()) return;
+        const face = handleAt(down.position);
+        if (!face) return;
+        drag = { face, start: Cesium.Cartesian2.clone(down.position), moved: false };
+        camera.enableInputs = false;
+        scene.canvas.style.cursor = "grabbing";
     }, Cesium.ScreenSpaceEventType.LEFT_DOWN);
 
-    dragHandler.setInputAction(movement => {
-        if (!dragging) return;
-        const axis = dragging.kind === "plane" ? S.axis : dragging.axis;
-        const world = local(...handlePoint(dragging));
-        moveFace(dragging, metresAlong(axis, world, movement.startPosition, movement.endPosition));
+    handler.setInputAction(move => {
+        if (drag) {
+            if (Cesium.Cartesian2.distance(drag.start, move.endPosition) > 3) drag.moved = true;
+            if (drag.moved) dragBy(drag.face, move.startPosition, move.endPosition);
+            return;
+        }
+        // Hover feedback, at most every 80 ms.
+        if (!visualsOn() || S.placing) return;
+        const now = performance.now();
+        if (now - lastHover < 80) return;
+        lastHover = now;
+        const face = handleAt(move.endPosition);
+        const key = face ? face.key : null;
+        if (key !== S.hover) {
+            S.hover = key;
+            scene.canvas.style.cursor = key ? "grab" : "";
+        }
     }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
 
-    dragHandler.setInputAction(() => {
-        if (!dragging) return;
-        dragging = null;
+    handler.setInputAction(() => {
+        if (!drag) return;
+        if (!drag.moved && drag.face.kind === "plane") {
+            drag.face.plane.dir = mul(drag.face.plane.dir, -1); // click on the arrow: flip
+            changed();
+        }
+        drag = null;
+        block();
         camera.enableInputs = true;
-        viewer.scene.canvas.style.cursor = "";
+        scene.canvas.style.cursor = S.hover ? "grab" : "";
     }, Cesium.ScreenSpaceEventType.LEFT_UP);
 
-    // ---- Panel ----------------------------------------------------------
+    function dragBy(face, start, end) {
+        if (face.kind === "plane") {
+            const plane = face.plane;
+            plane.point = add(plane.point, mul(plane.dir, metresAlong(plane.dir, plane.point, start, end)));
+            clampPlane(plane);
+        } else if (face.kind === "face" && S.box) {
+            const e = mul(boxAxes(S.box)[face.axis], face.sign); // outward
+            const facePoint = add(S.box.center, mul(e, S.box.half[face.axis]));
+            const delta = metresAlong(e, facePoint, start, end);
+            const half = Math.max(SECTION.minGap / 2, S.box.half[face.axis] + delta / 2);
+            const applied = (half - S.box.half[face.axis]) * 2;
+            S.box.half[face.axis] = half;
+            S.box.center = add(S.box.center, mul(e, applied / 2)); // opposite face stays put
+        } else if (face.kind === "move" && S.box) {
+            const a = groundPoint(start, S.box.center.z);
+            const b = groundPoint(end, S.box.center.z);
+            if (a && b) S.box.center = add(S.box.center, v3(b.x - a.x, b.y - a.y, 0));
+        }
+        changed();
+    }
+
+    // ---- Panel -------------------------------------------------------------
     const toolbar = viewer.container.querySelector(".cv-toolbar");
     const openButton = el("button", "cv-tool-button", "Section");
-    openButton.title = "Section plane / section box";
+    openButton.title = "Section planes and section box";
     (toolbar || viewer.container).append(openButton);
 
     const panel = el("div", "cv-panel cv-section-panel");
@@ -313,143 +522,194 @@ export function createSectionTool(viewer, adapters) {
 
     const header = el("div", "cv-section-header");
     const closeButton = el("button", "cv-info-close", "\u00D7");
-    closeButton.title = "Close";
+    closeButton.title = "Close (cuts stay on)";
     header.append(el("span", "cv-section-title", "Section"), closeButton);
 
-    function segmented(options, onPick) {
-        const group = el("div", "cv-toggle");
-        const buttons = {};
-        options.forEach(([value, label]) => {
-            const b = el("button", null, label);
-            b.addEventListener("click", () => onPick(value));
-            buttons[value] = b;
-            group.append(b);
-        });
-        return { group, buttons };
-    }
+    const tabs = el("div", "cv-section-tabs");
+    const tabPlanes = el("button", null, "Planes");
+    const tabBox = el("button", null, "Box");
+    tabs.append(tabPlanes, tabBox);
 
-    const modeToggle = segmented([["off", "Off"], ["plane", "Plane"], ["box", "Box"]], setMode);
-    const modeRow = el("div", "cv-section-row");
-    modeRow.append(modeToggle.group);
-
-    // Plane controls
-    const planeBox = el("div", "cv-section-group");
-    const axisToggle = segmented(AXES.map(a => [a, a.toUpperCase()]), a => {
-        S.axis = a;
-        S.plane = round((S.range[a][0] + S.range[a][1]) / 2);
-        rebuildClipping();
-        syncControls();
+    // Planes tab
+    const planesTab = el("div", "cv-section-body");
+    const addPlaneButton = el("button", "cv-primary-button", "+ Add plane");
+    addPlaneButton.title = "Then click a floor or wall on the model";
+    const quick = el("div", "cv-section-quick");
+    quick.append(el("span", "cv-muted-small", "Quick add:"));
+    const quickButtons = [
+        ["Plan", "Horizontal cut through the middle, removes the top half", () => addPlane(v3(0, 0, 1), extentCenter())],
+        ["Section N\u2013S", "Vertical cut running north-south, removes the east half", () => addPlane(v3(1, 0, 0), extentCenter())],
+        ["Section E\u2013W", "Vertical cut running east-west, removes the north half", () => addPlane(v3(0, 1, 0), extentCenter())]
+    ].map(([label, tip, action]) => {
+        const b = el("button", "cv-small-button", label);
+        b.title = tip;
+        b.addEventListener("click", () => { if (ensureFrame()) action(); });
+        quick.append(b);
+        return b;
     });
-    const flipButton = el("button", "cv-small-button", "Flip");
-    flipButton.title = "Keep the other side of the cut";
-    flipButton.addEventListener("click", () => { S.flip = !S.flip; updatePlanes(); syncControls(); });
-    const axisRow = el("div", "cv-section-row");
-    axisRow.append(axisToggle.group, flipButton);
-    const planeSlider = slider(v => { S.plane = v; updatePlanes(); syncControls(); });
-    const planeValue = el("span", "cv-section-value");
-    const planeRow = el("div", "cv-section-row");
-    planeRow.append(planeSlider, planeValue);
-    planeBox.append(axisRow, planeRow);
-
-    // Box controls
-    const boxBox = el("div", "cv-section-group");
-    const boxInputs = {};
-    AXES.forEach(a => {
-        const label = el("div", "cv-section-axis", AXIS_LABEL[a]);
-        label.style.borderLeftColor = SECTION.axisColors[a];
-        const minSlider = slider(v => { S.box[a][0] = Math.min(v, S.box[a][1] - SECTION.minGap); updatePlanes(); syncControls(); });
-        const maxSlider = slider(v => { S.box[a][1] = Math.max(v, S.box[a][0] + SECTION.minGap); updatePlanes(); syncControls(); });
-        const value = el("span", "cv-section-value");
-        const r1 = el("div", "cv-section-row");
-        r1.append(el("span", "cv-section-minmax", "min"), minSlider);
-        const r2 = el("div", "cv-section-row");
-        r2.append(el("span", "cv-section-minmax", "max"), maxSlider);
-        boxBox.append(label, r1, r2, value);
-        boxInputs[a] = { minSlider, maxSlider, value };
+    const planeList = el("div", "cv-plane-list");
+    const clearPlanes = el("button", "cv-link", "Clear all");
+    clearPlanes.addEventListener("click", () => {
+        [...S.planes].forEach(p => (p.entities || []).forEach(e => viewer.entities.remove(e)));
+        S.planes = [];
+        changed();
     });
+    planesTab.append(addPlaneButton, quick, planeList, clearPlanes);
 
-    const resetButton = el("button", "cv-small-button", "Reset");
-    resetButton.title = "Back to the full model extent";
-    resetButton.addEventListener("click", () => { resetValues(); rebuildClipping(); syncControls(); });
-    const footer = el("div", "cv-section-row");
-    footer.append(resetButton);
-    const targetNote = el("div", "cv-section-note");
-    const help = el("div", "cv-section-note",
-        "Metres from the model centre. Drag the coloured dots on the model to move a cut.");
+    // Box tab
+    const boxTab = el("div", "cv-section-body");
+    const boxButtons = el("div", "cv-section-quick");
+    const fitButton = el("button", "cv-primary-button", "Fit to model");
+    fitButton.title = "A box around the whole model; then drag its faces inwards";
+    const placeButton = el("button", "cv-small-button", "Place on model");
+    placeButton.title = "Then click a point on the model; a smaller box is centred there";
+    boxButtons.append(fitButton, placeButton);
+    const rotateRow = el("div", "cv-section-row");
+    const rotate = el("input", "cv-slider");
+    rotate.type = "range"; rotate.min = "-90"; rotate.max = "90"; rotate.step = "1"; rotate.value = "0";
+    const rotateValue = el("span", "cv-muted-small", "0\u00B0");
+    rotateRow.append(el("span", "cv-muted-small", "Rotate"), rotate, rotateValue);
+    const boxInfo = el("div", "cv-muted-small cv-box-info");
+    const clearBox = el("button", "cv-link", "Remove box");
+    boxTab.append(boxButtons, rotateRow, boxInfo, clearBox);
 
-    panel.append(header, modeRow, planeBox, boxBox, footer, targetNote, help);
+    // Footer
+    const footer = el("div", "cv-section-footer");
+    const showLabel = el("label", "cv-check");
+    const showCheck = el("input");
+    showCheck.type = "checkbox";
+    showCheck.checked = true;
+    showLabel.append(showCheck, document.createTextNode(" Show frame and handles"));
+    const hint = el("div", "cv-section-hint");
+    footer.append(showLabel, hint);
 
-    function slider(onInput) {
-        const input = el("input", "cv-slider");
-        input.type = "range";
-        input.step = String(SECTION.step);
-        input.addEventListener("input", () => onInput(round(Number(input.value))));
-        return input;
-    }
+    panel.append(header, tabs, planesTab, boxTab, footer);
 
-    function setRange(input, a) {
-        input.min = String(S.range[a][0]);
-        input.max = String(S.range[a][1]);
-    }
+    function setHint(text) { hint.textContent = text; }
 
-    function syncControls() {
-        Object.entries(modeToggle.buttons).forEach(([m, b]) => b.classList.toggle("active", m === S.mode));
-        Object.entries(axisToggle.buttons).forEach(([a, b]) => b.classList.toggle("active", a === S.axis));
-        flipButton.classList.toggle("active", S.flip);
-        planeBox.style.display = S.mode === "plane" ? "" : "none";
-        boxBox.style.display = S.mode === "box" ? "" : "none";
-        footer.style.display = S.mode === "off" ? "none" : "";
-
-        setRange(planeSlider, S.axis);
-        planeSlider.value = String(S.plane);
-        planeValue.textContent = `${S.plane.toFixed(1)} m (keeps ${S.flip ? "above / after" : "below / before"})`;
-
-        AXES.forEach(a => {
-            const ui = boxInputs[a];
-            setRange(ui.minSlider, a);
-            setRange(ui.maxSlider, a);
-            ui.minSlider.value = String(S.box[a][0]);
-            ui.maxSlider.value = String(S.box[a][1]);
-            ui.value.textContent = `${S.box[a][0].toFixed(1)} to ${S.box[a][1].toFixed(1)} m`;
-        });
-
-        const names = S.targets.map(t => t.name);
-        targetNote.textContent = S.mode === "off" ? "" :
-            (names.length ? `Cutting: ${names.join(", ")}` : "No 3D models to cut");
-        openButton.classList.toggle("active", S.mode !== "off");
-        updateVisuals();
-    }
-
-    // ---- Mode and target changes --------------------------------------
-    function setMode(mode) {
-        if (mode !== "off" && (S.dirty || !S.frame)) {
-            if (!computeFrame()) mode = "off";
-            else resetValues();
+    function defaultHint() {
+        if (S.placing === "plane") return "Click a floor or wall on the model to place the plane. Esc to cancel.";
+        if (S.placing === "box") return "Click a point on the model to centre the box. Esc to cancel.";
+        if (S.tab === "planes") {
+            return S.planes.length
+                ? "Drag an arrow to move its plane. Click an arrow to flip it. The arrow points at the part that is cut away."
+                : "Add a plane by clicking the model, or use Quick add.";
         }
-        S.mode = mode;
-        rebuildClipping();
-        syncControls();
+        return S.box
+            ? "Drag a coloured dot to move that face. Drag the white dot to move the box."
+            : "Start with Fit to model, then drag the faces inwards.";
+    }
+
+    function startPlacing(mode) {
+        if (!ensureFrame()) return;
+        S.placing = S.placing === mode ? null : mode;
+        state.sectionPlacing = !!S.placing;
+        scene.canvas.style.cursor = S.placing ? "crosshair" : "";
+        render();
+    }
+
+    addPlaneButton.addEventListener("click", () => startPlacing("plane"));
+    placeButton.addEventListener("click", () => startPlacing("box"));
+    fitButton.addEventListener("click", () => { if (ensureFrame()) fitBox(); });
+    clearBox.addEventListener("click", () => { S.box = null; changed(); });
+    rotate.addEventListener("input", () => {
+        if (!S.box) return;
+        S.box.angle = Number(rotate.value);
+        changed();
+    });
+    tabPlanes.addEventListener("click", () => { S.tab = "planes"; cancelPlacing(); changed(); });
+    tabBox.addEventListener("click", () => { S.tab = "box"; cancelPlacing(); changed(); });
+    showCheck.addEventListener("change", () => { S.showVisuals = showCheck.checked; render(); });
+    openButton.addEventListener("click", () => setPanelOpen(!S.panelOpen));
+    closeButton.addEventListener("click", () => setPanelOpen(false));
+    document.addEventListener("keydown", e => { if (e.key === "Escape" && S.placing) { cancelPlacing(); render(); } });
+
+    function cancelPlacing() {
+        S.placing = null;
+        state.sectionPlacing = false;
+        scene.canvas.style.cursor = "";
     }
 
     function setPanelOpen(open) {
         S.panelOpen = open;
         panel.style.display = open ? "" : "none";
-        openButton.classList.toggle("open", open);
-        updateVisuals();
+        if (!open) cancelPlacing();
+        render();
     }
 
-    openButton.addEventListener("click", () => setPanelOpen(!S.panelOpen));
-    closeButton.addEventListener("click", () => setPanelOpen(false));
+    function renderPlaneList() {
+        planeList.replaceChildren();
+        if (S.planes.length === 0) {
+            planeList.append(el("div", "cv-muted-small", "No planes yet."));
+            return;
+        }
+        S.planes.forEach(plane => {
+            const row = el("div", "cv-plane-row" + (plane.visible ? "" : " off"));
+            const swatch = el("span", "cv-swatch");
+            swatch.style.background = plane.color;
+            const text = el("div", "cv-plane-text");
+            text.append(el("div", "cv-plane-name", plane.name), el("div", "cv-muted-small", describePlane(plane)));
+            const hide = el("button", "cv-small-button", plane.visible ? "Hide" : "Show");
+            hide.title = "Turn this cut off / on";
+            hide.addEventListener("click", () => { plane.visible = !plane.visible; changed(); });
+            const flip = el("button", "cv-small-button", "Flip");
+            flip.title = "Cut away the other side";
+            flip.addEventListener("click", () => { plane.dir = mul(plane.dir, -1); changed(); });
+            const del = el("button", "cv-small-button", "\u00D7");
+            del.title = "Delete plane";
+            del.addEventListener("click", () => removePlane(plane));
+            row.append(swatch, text, hide, flip, del);
+            planeList.append(row);
+        });
+    }
 
-    // A new project means new target models: re-fit the section to them.
+    function render() {
+        tabPlanes.classList.toggle("active", S.tab === "planes");
+        tabBox.classList.toggle("active", S.tab === "box");
+        planesTab.style.display = S.tab === "planes" ? "" : "none";
+        boxTab.style.display = S.tab === "box" ? "" : "none";
+
+        const full = S.planes.length >= SECTION.maxPlanes;
+        addPlaneButton.disabled = full;
+        quickButtons.forEach(b => { b.disabled = full; });
+        addPlaneButton.classList.toggle("active", S.placing === "plane");
+        addPlaneButton.textContent = S.placing === "plane" ? "Click the model\u2026" :
+            (full ? `Maximum ${SECTION.maxPlanes} planes` : "+ Add plane");
+        placeButton.classList.toggle("active", S.placing === "box");
+        clearPlanes.style.display = S.planes.length ? "" : "none";
+        if (S.frame) renderPlaneList(); else planeList.replaceChildren(el("div", "cv-muted-small", "No planes yet."));
+
+        rotate.disabled = !S.box;
+        rotate.value = String(S.box ? S.box.angle : 0);
+        rotateValue.textContent = `${S.box ? S.box.angle : 0}\u00B0`;
+        boxInfo.textContent = describeBox();
+        clearBox.style.display = S.box ? "" : "none";
+
+        setHint(defaultHint());
+
+        const cutting = S.clip.count > 0;
+        openButton.classList.toggle("active", cutting);
+        openButton.classList.toggle("open", S.panelOpen);
+        openButton.textContent = cutting ? "Section \u25CF" : "Section";
+        scene.requestRender();
+    }
+
+    function changed() {
+        applyClipping();
+        render();
+    }
+
+    // A different project: its models need a new frame, so start clean.
     on("project", () => {
+        S.planes.forEach(p => (p.entities || []).forEach(e => viewer.entities.remove(e)));
+        S.planes = [];
+        S.box = null;
         S.dirty = true;
-        if (S.mode === "off") return;
-        if (!computeFrame()) { S.mode = "off"; } else { resetValues(); }
-        rebuildClipping();
-        syncControls();
+        cancelPlacing();
+        S.clip.count = -1;
+        changed();
     });
 
-    syncControls();
-    return { setMode, setPanelOpen };
+    render();
+    return { setPanelOpen };
 }
