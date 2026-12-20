@@ -116,27 +116,34 @@ export function createSectionTool(viewer, adapters) {
         return true;
     }
 
-    // Boxes around the actual geometry of the tiles. The tileset's outer
-    // box is often much larger than the building, so use the content
-    // boxes of the leaf tiles (and of "add" tiles, whose content is not
-    // repeated in their children) instead.
+    // Volumes around the model's real geometry. The tileset's own boxes
+    // are often much larger than the building (Cesium ion tiles models in
+    // a grid of cubes, e.g. 2048 m), so use, in this order:
+    //   1. the geometry bounds of every tile that has loaded
+    //   2. the content boxes of leaf tiles (and "add" tiles)
+    //   3. the root box (caller's fallback)
     function contentVolumes(tileset) {
-        const out = [];
+        const geometry = [];
+        const boxes = [];
         const stack = tileset.root ? [tileset.root] : [];
         let visited = 0;
-        while (stack.length && visited < 5000) {
+        while (stack.length && visited < 20000) {
             const tile = stack.pop();
             visited++;
             const children = tile.children || [];
+            const model = tile.contentReady && tile.content && tile.content._model;
+            if (model && model.ready) {
+                try { geometry.push(model.boundingSphere); } catch (e) { /* not ready */ }
+            }
             const isLeaf = children.length === 0;
             const isAdd = tile.refine === 0; // Cesium3DTileRefine.ADD
             if (tile.hasRenderableContent && (isLeaf || isAdd)) {
                 const v = tile.contentBoundingVolume;
-                if (v && v.boundingVolume) out.push(v.boundingVolume);
+                if (v && v.boundingVolume) boxes.push(v.boundingVolume);
             }
             children.forEach(c => stack.push(c));
         }
-        return out;
+        return geometry.length ? geometry : boxes;
     }
 
     const extentCenter = () => mul(add(S.extent.min, S.extent.max), 0.5);
@@ -204,6 +211,20 @@ export function createSectionTool(viewer, adapters) {
         return entry;
     }
 
+    // Cesium normally builds a collection's plane texture just before it
+    // draws a frame. Picking (hover, clicks, drag handles) draws without
+    // that step, so a cut switched on just before a pick had no texture
+    // yet and rendering stopped. Building it here, after every change,
+    // means it always exists.
+    function buildTexture(collection) {
+        if (!scene.frameState || !scene.frameState.context) return;
+        try {
+            collection.update(scene.frameState);
+        } catch (e) {
+            console.warn("[Section] could not prepare clipping planes", e);
+        }
+    }
+
     function applyClipping() {
         const specs = currentSpecs().slice(0, SECTION.maxPlanes);
         adapters.forEach(({ tileset }) => {
@@ -223,6 +244,7 @@ export function createSectionTool(viewer, adapters) {
                 plane.distance = d;
             });
             collection.enabled = use.length > 0;
+            buildTexture(collection);
         });
         S.cutting = specs.length > 0;
     }
