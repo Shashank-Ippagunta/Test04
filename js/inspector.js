@@ -90,8 +90,13 @@ export function createInspector(viewer, adapters, kmlLayers) {
 
     const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
     handler.setInputAction(movement => {
-        const picked = viewer.scene.pick(movement.position);
-        if (picked && picked.id && picked.id.cvSection) return; // section tool handle
+        // The section tool uses this click (placing a plane, ending a drag).
+        if (state.sectionPlacing || performance.now() < (state.ignoreClickUntil || 0)) return;
+        // Look through see-through section fills to the object behind;
+        // a click on a section handle selects nothing.
+        const picks = viewer.scene.drillPick(movement.position, 5);
+        if (picks[0] && picks[0].id && picks[0].id.cvSection && picks[0].id.cvSection.kind !== "fill") return;
+        const picked = picks.find(p => !(p && p.id && p.id.cvSection));
         clearSelection();
         if (picked && picked.tileset && typeof picked.getProperty === "function") {
             select3d(picked);
